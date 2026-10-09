@@ -1,4 +1,4 @@
-﻿// ==UserScript==
+// ==UserScript==
 // @name        Joyreactor advanced script
 // @namespace   http://joyreactor.cc/tag/jras
 // @description comment tree collapse, remove/hide posts/comments by username/tag, remove share buttons and more on http://joyreactor.cc/tag/jras
@@ -18,7 +18,7 @@
 // @connect     img10.reactor.cc
 // @require     http://ajax.googleapis.com/ajax/libs/jquery/2.2.0/jquery.min.js
 // @require     https://code.jquery.com/ui/1.11.4/jquery-ui.min.js
-// @version     2.5.11
+// @version     2.6.0
 // @grant       GM.getValue
 // @grant       GM.setValue
 // @grant       GM.listValues
@@ -32,9 +32,17 @@
 // @run-at      document-end
 // ==/UserScript==
 
-const JRAS_CurrVersion = '2.5.11';
+const JRAS_CurrVersion = '2.6.0';
 
 /* RELEASE NOTES
+ 2.6.0
+   + Опция Задержка появления Tooltipа в мс [300]
+   + Опция Хоткей включения/выключения звука видео [ctrl+alt+m]
+   + Опция Список тегов где видео поста не будет мьютиться пока читаешь коменты ["похуй пляшем"]
+   + Опция Блокировка тегов и юзеров по точному совпадению [true]
+   * Блокировка по нику и тегу больше не строит селектор из имён. Баг на скобках и кавычках поправлен
+   * Исправлены гонки авто-выключения и включения звука при скролле, рефакторинг работы со звуком, оптимизация
+   * Исправлен баг сворачивающихся коментов, когда разворачивались не полностью при первом и повторном раскрытии
  2.5.11
    * Функционал отправки личных сообщений был переписан с использованием GraphQL.
  2.5.9
@@ -135,13 +143,18 @@ const JRAS_CurrVersion = '2.5.11';
     }
     makeAllUsersCommentsLink();
 
-    userRemove(userOptions.data.BlockUsers);
-    tagRemove(userOptions.data.BlockTags, true);
+    userRemove(undefined, userOptions.data.BlockUsers);
+    tagRemove(undefined, userOptions.data.BlockTags, true);
 
     subscribeShowComment();
-    videoSoundController.subscribe();
 
     dynamicStyle();
+
+    $(win.document).on('keydown.jrasSoundKey', function(e){
+      if (videoSoundController.handleHotkey(e)) {
+        e.preventDefault();
+      }
+    });
 
   }catch(err){
     win.console.log("~~JRAS_ERROR: " + err + '\n' + err.stack)
@@ -166,6 +179,7 @@ const JRAS_CurrVersion = '2.5.11';
         makeTreeComments: { dt: null, propData: function(){return { def: true, type: 'checkbox'}}},
         treeCommentsOnlyFullPost: { dt: null, propData: function(){return { def: false, type: 'checkbox'}}},
         whenCollapseMakeRead: { dt: null, propData: function(){return { def: true, type: 'checkbox'}}},
+        tooltipShowDelay: { dt: null, propData: function(){return { def: 300, type: 'number', min: 0, max: 999}}},
         isToBeLoadingUserData: { dt: null, propData: function(){return { def: true, type: 'checkbox'}}},
         hideUserAwardsWhen: { dt: null, propData: function(){return { def: 60, type: 'combobox'}},
           values: function(){const retVal = {}; for(let i = 0; i < 101; i += 5){ if (i != 0 && i < 20){continue} retVal[i] = i} return retVal}},
@@ -230,6 +244,8 @@ const JRAS_CurrVersion = '2.5.11';
         autoUnmuteVideoNone: { dt: null, propData: function(){return { def: false, type: 'radio', group: 'autoUnmuteVideoMode'}}},
         autoUnmuteVideoOnHalfScreen: { dt: null, propData: function(){return { def: false, type: 'radio', group: 'autoUnmuteVideoMode'}}},
         autoUnmuteVideoOnScreenMiddle: { dt: null, propData: function(){return { def: true, type: 'radio', group: 'autoUnmuteVideoMode'}}},
+        videoSoundHotkey: { dt: null, propData: function () { return { def: 'Ctrl+Alt+M', type: 'edit'}}},
+        videoSoundProtectTagged: { dt: null, propData: function(){return { def: 'похуй пляшем', type: 'edit'}}},
         showUserLinks: { dt: null, propData: function () { return { def: true, type: 'checkbox' } }},
         showUserLinksProgressbar: { dt: null, propData: function () { return { def: true, type: 'checkbox' } }},
         loadFavoriteIcoForUserLinks: {dt: null, propData: function () { return { def: true, type: 'checkbox' } }},
@@ -251,6 +267,7 @@ const JRAS_CurrVersion = '2.5.11';
 
         BlockUsers: [],
         BlockTags: [],
+        blockExactMatch: { dt: null, propData: function(){return { def: true, type: 'checkbox'}}},
 
         init: function(prop){ if (!this[prop]){return} this[prop].dt = this[prop].propData().def },
         validator: function (prop, val) { if (!this[prop]) { return } return (this[prop]['validator']) ? this[prop].validator() : $.isNumeric(val) && val >= this[prop].propData().min && val <= this[prop].propData().max },
@@ -453,6 +470,8 @@ const JRAS_CurrVersion = '2.5.11';
         jrasOptions[user] = JSON.parse(b64decode(impData));
         this.saveOpt(jrasOptions);
         this.setUserDataFrom(jrasOptions[user]);
+        this.data.BlockUsers = parseBlockListText(this.data.BlockUsers.join('\n'), false);
+        this.data.BlockTags = parseBlockListText(this.data.BlockTags.join('\n'), true);
         return true;
       }
     };
@@ -466,6 +485,61 @@ const JRAS_CurrVersion = '2.5.11';
   }
   function b64decode(str){
     return decodeURIComponent(escape(atob(str)));
+  }
+
+  function normalizeBlockText(str){
+    if (str === undefined || str === null) { return '' }
+    return String(str).replace(/\s+/g, ' ').trim();
+  }
+
+  function blockTagsIgnoreList(){
+    return ['jras'];
+  }
+
+  // список заблокированного
+  function readBlockList(list){
+    if (Array.isArray(list)) {
+      return parseBlockListText(list.join('\n'), list === userOptions.data.BlockTags);
+    }
+    if (typeof list === 'string') {
+      return parseBlockListText(list, false);
+    }
+    return [];
+  }
+
+  function isBlockedValue(value, blockNames, exactMatch){
+    const val = normalizeBlockText(value).toLowerCase();
+    if (val === '') { return false }
+    for (let i = 0; i < blockNames.length; i++){
+      const name = blockNames[i].toLowerCase();
+      if (name === '') { continue }
+      if (exactMatch) {
+        if (val === name) { return true }
+      } else if (val.indexOf(name) !== -1) {
+        return true
+      }
+    }
+    return false;
+  }
+
+  function hasStrictBlockMatch(blockNames, value){
+    return isBlockedValue(value, blockNames, true);
+  }
+
+  function parseBlockListText(text, isTagList){
+    const retVal = [];
+    const lines = String(text === undefined || text === null ? '' : text).split('\n');
+    for (let i = 0; i < lines.length; i++){
+      const item = normalizeBlockText(lines[i]);
+      if (item === '' || retVal.indexOf(item) !== -1) { continue }
+      if (isTagList && blockTagsIgnoreList().indexOf(item.toLowerCase()) !== -1) { continue }
+      retVal.push(item);
+    }
+    return retVal;
+  }
+
+  function strictUserCompare(){
+    return userOptions.val('blockExactMatch') === true;
   }
 
   function removeRedirectLink($inElm){
@@ -613,56 +687,54 @@ const JRAS_CurrVersion = '2.5.11';
     }
   }
 
-  function userRemove(userNameArr){
-    let currentUser;
-    const blockUsersAsFindStr = 'a:contains(' + userOptions.data.BlockUsers.join('), a:contains(') + ')';
-    $(blockUsersAsFindStr).parent('div.uhead_nick').closest('div.article').each(function(idx, elm){
-      currentUser = $(this).find(blockUsersAsFindStr).text();
-      if(userNameArr.indexOf(currentUser) != -1){
-        if (userOptions.val('fullDelUserPost')){
-          $(this).remove();
-          return;
-        }
-        elm.parentElement.style.paddingBottom = '40px';
-        makeBlockPostElements(elm, elm.parentElement.id, lng.getVal('JRAS_POSTBLOCKBYUSER'), currentUser, '', false);
-        // win.console.info('  user - ' + currentUser + ' : hide post - ' + elm.parentElement.id);
-        $(this).hide();
+  function userRemove($inElm, userNameArr){
+    const blockNames = readBlockList(userNameArr);
+    if (!blockNames.length) { return }
+    const $scope = $inElm && $inElm.length ? $inElm : $(document);
+
+    $scope.find('div.uhead_nick > a').filter(function(){
+      return isBlockedValue($(this).text(), blockNames, strictUserCompare());
+    }).closest('div.article').each(function(idx, elm){
+      const currentUser = normalizeBlockText($(elm).find('div.uhead_nick > a').first().text());
+      if (userOptions.val('fullDelUserPost')){
+        $(elm).remove();
+        return;
       }
+      elm.parentElement.style.paddingBottom = '40px';
+      makeBlockPostElements(elm, elm.parentElement.id, lng.getVal('JRAS_POSTBLOCKBYUSER'), currentUser, '', false);
+      $(elm).hide();
     });
-    $(blockUsersAsFindStr).parent('span.reply-link').closest('div[id^=comment_txt_].txt').each(function(idx, elm){
-      currentUser = $(this).find(blockUsersAsFindStr).text();
-      if(userNameArr.indexOf(currentUser) != -1){
-        //       $(this).remove(); // для просто удаления. Будет пустой комент
-        //       return;
-        makeBlockCommElements(elm, elm.parentElement.id, lng.getVal('JRAS_COMMBLOCKBYUSER'), currentUser);
-        // win.console.info('  user - ' + currentUser + ' : hide comment - ' + elm.parentElement.id);
-        $(this).hide();
-      }
-    })
+
+    $scope.find('span.reply-link > a.comment_username').filter(function(){
+      return isBlockedValue($(this).text(), blockNames, strictUserCompare());
+    }).closest('div[id^=comment_txt_].txt').each(function(idx, elm){
+      const currentUser = normalizeBlockText($(elm).find('span.reply-link > a.comment_username').first().text());
+      makeBlockCommElements(elm, elm.parentElement.id, lng.getVal('JRAS_COMMBLOCKBYUSER'), currentUser);
+      $(elm).hide();
+    });
   }
 
-  function tagRemove(tagNameArr, strictComp){
-    const findStr = 'a:contains(' + tagNameArr.join('), a:contains(') + ')';
-    //     findStr = ':contains(Anime):not(:contains(Anime Coub))'; // тест варианта условной блокировки
+  function tagRemove($inElm, tagNameArr, strictComp){
+    const blockNames = readBlockList(tagNameArr);
+    if (!blockNames.length) { return }
+    const exactMatch = strictComp === true;
+    const $scope = $inElm && $inElm.length ? $inElm : $(document);
 
-    $('.taglist ' + findStr).closest('div.article').each(function(idx, elm){
-      let foundTagStr = '';
-      let validTag = strictComp !== true;
-      $(this).find('.taglist').find(findStr).text(function(index, text){
-        if(strictComp === true){
-          validTag = validTag || tagNameArr.indexOf(text) != -1;
-        }
-        foundTagStr += ' "' + text + '"';
-      });
-      if(validTag){
-        // $(this).remove();
-        // return;
-        elm.parentElement.style.paddingBottom = '40px';
-        makeBlockPostElements(elm, elm.parentElement.id, lng.getVal('JRAS_POSTBLOCKBYTAG'), foundTagStr, '', true);
-        // win.console.info('hide post by tag - ' + foundTagStr);
-        $(this).hide();
-      }
-    })
+    $scope.find('.taglist a').each(function(){
+      const tagText = normalizeBlockText($(this).text());
+      if (!isBlockedValue(tagText, blockNames, exactMatch)) { return }
+
+      const $article = $(this).closest('div.article');
+      if (!$article.length) { return }
+      // один пост прячем один раз, даже если под блокировку попал не один тег
+      if ($article.data('jrasTagBlocked')) { return }
+      $article.data('jrasTagBlocked', true);
+
+      const elm = $article.get(0);
+      elm.parentElement.style.paddingBottom = '40px';
+      makeBlockPostElements(elm, elm.parentElement.id, lng.getVal('JRAS_POSTBLOCKBYTAG'), ' "' + tagText + '"', '', true);
+      $article.hide();
+    });
   }
 
   function getMediaUrl(url){
@@ -889,11 +961,11 @@ const JRAS_CurrVersion = '2.5.11';
   function makeCommentSizer(elm){
 
     const makeBody = function($newCommBoy){
-      const origHeight = parseInt($newCommBoy.height());
+      const origHeight = $newCommBoy.height();
       if (origHeight < userOptions.val('collapseCommentWhenSize')){
         return
       }
-      $newCommBoy.attr('origheight', origHeight)
+      $newCommBoy.data('jrasCommentExpanded', false)
         .after('<div id="jras-commSizer-sizer-all" title="' + lng.getVal('JRAS_COMMENTS_EXPANDCOLL_ALL') + '" class="jras-comment-expand-all jras-comment-expand-all-img"></div><div id="jras-commSizer-sizer" class="jras-comment-sizer"></div><br>')
         .css({
           'height': userOptions.val('collapseCommentToSize') + 'px',
@@ -905,21 +977,30 @@ const JRAS_CurrVersion = '2.5.11';
           opt = {action:'', correctPos:true}
         }
         const $commBody = $(this).parent().find('#jras-commSizer-newBody');
-        let h = $commBody.attr('origheight');
-        const op = userOptions.val('collapseCommentToSize');
+        let expanded;
         switch (opt.action) {
           case 'open':
+            expanded = true;
             break;
           case 'close':
-            h = op;
+            expanded = false;
             break;
           default:
-            h = parseInt($commBody.height()) == h ? op : h ;
+            expanded = !$commBody.data('jrasCommentExpanded');
             break;
         }
+        $commBody.stop(true, false);
+        const currentHeight = $commBody.height();
+        let h = userOptions.val('collapseCommentToSize');
+        if (expanded) {
+          $commBody.css('height', 'auto');
+          h = $commBody.height();
+        }
+        $commBody.height(currentHeight).data('jrasCommentExpanded', expanded);
         $commBody.animate({ 'height': h }, {
           duration: 300,
           complete: function(){
+            if (expanded) { $(this).css('height', 'auto') }
             correctPageHeight();
             if (!opt.correctPos) {return}
             const tmp = $(this).closest('div[id^=comment].comment').offset().top;
@@ -933,8 +1014,8 @@ const JRAS_CurrVersion = '2.5.11';
         });
       });
       $(elm).find('#jras-commSizer-sizer-all').click(function(){
-        const h = parseInt($(this).parent().find('#jras-commSizer-newBody').css('height'));
-        const action = (userOptions.val('collapseCommentToSize') == h) ? 'open' : 'close' ;
+        const expanded = $(this).parent().find('#jras-commSizer-newBody').data('jrasCommentExpanded');
+        const action = expanded ? 'close' : 'open';
         $('div#jras-commSizer-sizer.jras-comment-sizer').each(function(){
           $(this).trigger('click', [{action: action, correctPos: false}]);
         });
@@ -945,7 +1026,7 @@ const JRAS_CurrVersion = '2.5.11';
     if (page.isNewDesign){
       selector = ':not(.comments_bottom)';
     } else{
-      if (parseInt($(elm).height()) < userOptions.val('collapseCommentWhenSize')){
+      if ($(elm).height() < userOptions.val('collapseCommentWhenSize')){
         return;
       }
       selector = ':not(.reply-link)';
@@ -975,6 +1056,8 @@ const JRAS_CurrVersion = '2.5.11';
             }
             makeExtendedGifLinks($(mutation.addedNodes));
             videoSoundController.initControls($(mutation.addedNodes));
+            videoSoundController.observePosts($(mutation.addedNodes));
+            const blockNamesToCheck = readBlockList(userOptions.data.BlockUsers);
             for (const itm of mutation.addedNodes) {
               removeRedirectLink($(itm));
               showHiddenComments($(itm));
@@ -1012,13 +1095,12 @@ const JRAS_CurrVersion = '2.5.11';
                   };
                 })
               }
-              const blockUsersAsFindStr = 'a:contains(' + userOptions.data.BlockUsers.join('), a:contains(') + ')';
-              $(itm).find(blockUsersAsFindStr).closest('div[id^=comment_txt_].txt').each(function (idx, elm) {
-                const currUser = $.trim($(this).find(blockUsersAsFindStr).text());
-                if (userOptions.data.BlockUsers.indexOf(currUser) != -1) {
-                  makeBlockCommElements(elm, elm.parentElement.id, lng.getVal('JRAS_COMMBLOCKBYUSER'), currUser);
-                  $(this).hide();
-                }
+              $(itm).find('span.reply-link > a.comment_username').filter(function () {
+                return isBlockedValue($(this).text(), blockNamesToCheck, strictUserCompare());
+              }).closest('div[id^=comment_txt_].txt').each(function (idx, elm) {
+                const currUser = normalizeBlockText($(elm).find('span.reply-link > a.comment_username').first().text());
+                makeBlockCommElements(elm, elm.parentElement.id, lng.getVal('JRAS_COMMBLOCKBYUSER'), currUser);
+                $(elm).hide();
               })
             }
             correctPageHeight();
@@ -1028,13 +1110,20 @@ const JRAS_CurrVersion = '2.5.11';
       });
     });
 
-    $('div.post_comment_list').each(function(idx, elm){
+    const observedRoots = [];
+    const observeList = function(elm){
+      if (!elm || observedRoots.indexOf(elm) !== -1) { return }
+      observedRoots.push(elm);
       observer.observe(elm, {
-        characterData: true,
         childList: true,
         subtree: true
       });
-    })
+    };
+
+    $('div.post_comment_list').each(function(idx, elm){
+      observeList(elm);
+    });
+    observeList(document.getElementById('post_list') || document.body);
   }
 
   function makeTreeComments(){
@@ -1750,7 +1839,28 @@ const JRAS_CurrVersion = '2.5.11';
     });
   }
 
-  function makeTooltips(selector, openCallBack){
+  function makeTooltips(selector, openCallBack, delayOpening = false){
+    if (delayOpening) {
+      $(selector).each(function(){
+        const $item = $(this);
+        let openTimer;
+        $item.on('mouseover.jrasTooltipDelay', function(event){
+          event.stopImmediatePropagation();
+          if (event.relatedTarget && this.contains(event.relatedTarget)) { return }
+          clearTimeout(openTimer);
+          const delay = Math.max(0, Math.min(999, Number(userOptions.val('tooltipShowDelay')) || 0));
+          if (delay === 0) {
+            $item.tooltip('open', event);
+          } else {
+            openTimer = setTimeout(function(){
+              if ($item[0].isConnected) { $item.tooltip('open', event) }
+            }, delay);
+          }
+        }).on('mouseleave.jrasTooltipDelay', function(){
+          clearTimeout(openTimer);
+        });
+      });
+    }
     $(selector).tooltip({
       items: 'a',
       content: function(){
@@ -1901,7 +2011,7 @@ const JRAS_CurrVersion = '2.5.11';
         'word-break': 'break-all'
       });
       getTagData(TagName, TagLink, $tooltip, $tooltip.find('div#jras-tooltipcontainer'));
-    });
+    }, true);
   }
 
   function getTagData(tagName, tagLink, $tooltip, $outContainer){
@@ -2040,7 +2150,8 @@ const JRAS_CurrVersion = '2.5.11';
   }
 
   function makeJRASTagTooltipElm($container, tagName){
-    const txtToTagAction = (userOptions.data.BlockTags.indexOf(tagName) == -1)
+    const normTagName = normalizeBlockText(tagName);
+    const txtToTagAction = !hasStrictBlockMatch(readBlockList(userOptions.data.BlockTags), normTagName)
       ? lng.getVal('JRAS_BLOCKTAG_JRAS')
       : lng.getVal('JRAS_UNBLOCKTAG_JRAS');
 
@@ -2052,10 +2163,10 @@ const JRAS_CurrVersion = '2.5.11';
     `).find('#jras-tooltip-blocktag-jras');
     $blockTagJRAS.click({dataTagName: tagName, updateContainer: $blockTagJRAS}, function(eventObject){
       const t = eventObject.data.updateContainer.find('#jras-tooltip-blocktag-jras-text');
-      const iof = userOptions.data.BlockTags.indexOf(eventObject.data.dataTagName);
+      const iof = userOptions.data.BlockTags.indexOf(normTagName);
       if(iof == -1){
         t.text(lng.getVal('JRAS_UNBLOCKTAG_JRAS'));
-        userOptions.data.BlockTags.push(eventObject.data.dataTagName);
+        userOptions.data.BlockTags.push(normTagName);
       }else{
         t.text(lng.getVal('JRAS_BLOCKTAG_JRAS'));
         userOptions.data.BlockTags.splice(iof, 1);
@@ -2082,7 +2193,7 @@ const JRAS_CurrVersion = '2.5.11';
         'word-break': 'break-all'
       });
       getUserData(UserName, UserLink, $tooltip, $tooltip.find('div#jras-tooltipcontainer'));
-    });
+    }, true);
   }
 
   function getUserData(userName, userLink, $tooltip, $outContainer){
@@ -2295,7 +2406,10 @@ const JRAS_CurrVersion = '2.5.11';
   }
 
   function getSideBarSection($sideBarUser, sectCaption){
-    return $sideBarUser.find('.sidebar_block>.sideheader:contains(' + sectCaption + ') + div.sidebarContent');
+    const caption = normalizeBlockText(sectCaption);
+    return $sideBarUser.find('.sidebar_block>.sideheader').filter(function(){
+      return normalizeBlockText($(this).text()) === caption;
+    }).next('div.sidebarContent');
   }
 
   function makeModerElements($sideBarUser, $containerFor){
@@ -2384,7 +2498,8 @@ const JRAS_CurrVersion = '2.5.11';
   }
 
   function makeJRASUserTooltipElm(containerFoElements, userName){
-    const txtToUserAction = (userOptions.data.BlockUsers.indexOf(userName) == -1)
+    const normUserName = normalizeBlockText(userName);
+    const txtToUserAction = !hasStrictBlockMatch(readBlockList(userOptions.data.BlockUsers), normUserName)
       ? lng.getVal('JRAS_BLOCKUSER_JRAS')
       : lng.getVal('JRAS_UNBLOCKUSER_JRAS');
 
@@ -2396,10 +2511,10 @@ const JRAS_CurrVersion = '2.5.11';
     ).find('#jras-tooltip-blockuser-jras');
     $blockUserJRAS.click({dataUserName: userName, updateContainer: $blockUserJRAS}, function(eventObject){
       const t = eventObject.data.updateContainer.find('#jras-tooltip-blockuser-jras-text');
-      const iof = userOptions.data.BlockUsers.indexOf(eventObject.data.dataUserName);
+      const iof = userOptions.data.BlockUsers.indexOf(normUserName);
       if(iof == -1){
         t.text(lng.getVal('JRAS_UNBLOCKUSER_JRAS'));
-        userOptions.data.BlockUsers.push(eventObject.data.dataUserName);
+        userOptions.data.BlockUsers.push(normUserName);
       }else{
         t.text(lng.getVal('JRAS_BLOCKUSER_JRAS'));
         userOptions.data.BlockUsers.splice(iof, 1);
@@ -3614,19 +3729,28 @@ const JRAS_CurrVersion = '2.5.11';
           retVal = `<input id="${propID}Val" type="${propData.type}" name="${propData.group || prop}" value="${propData.value || prop}" style="vertical-align: middle;"/>
                     <label id="${propID}Caption" for="${propID}Val" style="cursor: pointer;vertical-align: middle;"/>`;
           break;
-        case 'combobox':
+        case 'combobox': {
           retVal = `<span id="${propID}Caption" style="vertical-align: middle;"/>
                     <select id="${propID}Val" name="jras-${prop}" style="vertical-align: middle;">`;
           const values = propObj.values();
           for (let a in values){ retVal += '<option value="' + a + '">' + values[a] + '</option>'}
           retVal += '</select>';
           break;
+        }
         case 'number':
           retVal = `<span id="${propID}Caption" style="vertical-align: middle;margin-left: 3px;line-height: 28px;"/>
                     <input id="${propID}Val" type="${propData.type}" min="${propData.min}" max="${propData.max}" style="width: 50px; vertical-align: middle;"/>`;
           break;
+        case 'edit':
+          retVal = `<span id="${propID}Caption" style="vertical-align: middle;margin-left: 3px;line-height: 28px;"/><br>
+                    <input id="${propID}Val" type="text" style="margin-left: 20px; vertical-align: middle;"/>`;
+          break;
       }
-      if (styleFor !== undefined){ $(retVal).find('#' + propID + styleFor).css(style) }
+      if (styleFor !== undefined){
+        const $tmp = $('<div>').html(retVal);
+        $tmp.find('#' + propID + styleFor).css(style)
+        retVal = $tmp.html();
+      }
       return retVal;
     };
     if(page.isNewDesign){
@@ -3681,6 +3805,8 @@ const JRAS_CurrVersion = '2.5.11';
                     <section class="jras-prop-gui-section"> ${getHTMLProp('videoSoundOptions')} </section>
                     <section class="jras-prop-gui-section jras-prop-gui-subsection">
                       ${getHTMLProp('restartVideoOnUnmute')} <br>
+                      ${getHTMLProp('videoSoundHotkey')} <br>
+                      ${getHTMLProp('videoSoundProtectTagged', 'Val', {'width': '80%'})} <br>
                       <div class="jras-prop-gui-radio-group">
                         ${getHTMLProp('videoSoundMuteOnPostScroll')} <br>
                         ${getHTMLProp('videoSoundMuteOnVideoScroll')}
@@ -3720,6 +3846,7 @@ const JRAS_CurrVersion = '2.5.11';
                     <section class="jras-prop-gui-section jras-prop-gui-small-section"> ${getHTMLProp('fullDelUserPost')} </section>
                     <section class="jras-prop-gui-section jras-prop-gui-small-section"> ${getHTMLProp('delUserPost')} </section>
                     <section class="jras-prop-gui-section jras-prop-gui-small-section"> ${getHTMLProp('showUserNameDelPost')} </section>
+                    <section class="jras-prop-gui-section jras-prop-gui-small-section"> ${getHTMLProp('blockExactMatch')} </section>
                     <span id="jras-guiBlockUserListCaption"></span>
                     <textarea id="jras-guiBlockUserList" style="width: 98%; border: 1px solid rgb(216, 216, 216); height: 139px;">
                     </textarea>
@@ -3730,6 +3857,7 @@ const JRAS_CurrVersion = '2.5.11';
                 </div>
                 <div id="jras-prop-gui-tab-3" class="jras-tabs-panel">
                   <div class="jras-tabs-panel-content">
+                    <section class="jras-prop-gui-section"> ${getHTMLProp('tooltipShowDelay')} </section>
                     <section class="jras-prop-gui-section"> ${getHTMLProp('isToBeLoadingUserData')} </section>
                     <section class="jras-prop-gui-section jras-prop-gui-subsection">
                       ${getHTMLProp('showUTOnLine')} <br>
@@ -3895,6 +4023,7 @@ const JRAS_CurrVersion = '2.5.11';
           break;
         case 'combobox':
         case 'number':
+        case 'edit':
           $propDialog.find('#' + getPropID(optName) + 'Val').val(userOptions.val(optName));
           break;
       }
@@ -3958,12 +4087,13 @@ const JRAS_CurrVersion = '2.5.11';
           break;
         case 'combobox':
         case 'number':
+        case 'edit':
           userOptions.val(optName, $propDialog.find('#' + getPropID(optName) + 'Val').val());
           break;
       }
     });
-    userOptions.data.BlockUsers = $propDialog.find('#jras-guiBlockUserList').val().split('\n');
-    userOptions.data.BlockTags = $propDialog.find('#jras-guiBlockTagList').val().split('\n');
+    userOptions.data.BlockUsers = parseBlockListText($propDialog.find('#jras-guiBlockUserList').val(), false);
+    userOptions.data.BlockTags = parseBlockListText($propDialog.find('#jras-guiBlockTagList').val(), true);
   }
 
   function VideoSoundController(deps) {
@@ -3974,6 +4104,7 @@ const JRAS_CurrVersion = '2.5.11';
 
     const videoSoundStates = new WeakMap();
     const videoSoundAutoChanges = new WeakMap();
+    const protectedPostUserOverrides = new WeakSet();
     let lastVideoVolume = loadVideoSoundVolume();
     let videoSoundScrollObserver;
     let videoSoundVideoScrollObserver;
@@ -4045,12 +4176,21 @@ const JRAS_CurrVersion = '2.5.11';
     }
 
     function setVideoMutedAuto(video, muted) {
+      if (!video) { return }
+      if (muted && isVideoSoundProtected(video)) { return }
+      setVideoMutedTracked(video, muted);
+    }
+
+    function setVideoMutedTracked(video, muted) {
+      if (!video) { return }
+      if (video.muted === muted) { return }
       addVideoSoundAutoChange(video);
       video.muted = muted;
     }
 
     function setVideoVolumeAuto(video, volume) {
       if (!$.isNumeric(volume)) { return }
+      if (video.volume === volume) { return }
       addVideoSoundAutoChange(video);
       video.volume = volume;
     }
@@ -4078,23 +4218,42 @@ const JRAS_CurrVersion = '2.5.11';
       $btn.attr('title', isMuted ? lng.getVal('JRAS_VIDEO_SOUND_UNMUTE') : lng.getVal('JRAS_VIDEO_SOUND_MUTE'));
     }
 
+    function applyUserUnmute(video) {
+      if (!video) { return }
+      const targetVolume = getTargetVideoSoundVolume();
+      if (video.volume !== targetVolume) {
+        video.volume = targetVolume;
+      }
+      if (video.muted) {
+        video.muted = false;
+      }
+      muteOtherVideos(video, true);
+      const playPromise = video.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch(function () { });
+      }
+    }
+
     function toggleVideoMute(video) {
       if (!video) { return }
+      const post = findPostContainerFor(video);
+      if (isTaggedPostProtected(post)) {
+        protectedPostUserOverrides.add(post);
+      }
       if (video.muted || video.volume === 0) {
         if (userOptions.val('restartVideoOnUnmute')) {
           try {
             video.currentTime = 0;
           } catch (e) { }
         }
-        video.volume = getTargetVideoSoundVolume();
-        video.muted = false;
+        applyUserUnmute(video);
       } else {
-        video.muted = true;
+        setVideoMutedTracked(video, true);
       }
     }
 
     function createVideoSoundButton(video) {
-      const $holder = $(video).closest('.video_holder');
+      const $holder = $(video).closest('.video_holder, .video_gif_holder');
       if (!$holder.length) { return }
       if ($holder.find('.jras-video-sound-btn').length) { return }
       const $btn = $('<div class="jras-video-sound-btn" />');
@@ -4142,22 +4301,45 @@ const JRAS_CurrVersion = '2.5.11';
     }
 
     function bindVideoSoundLoadListeners(video) {
-      const tryAttach = function () {
-        if (tryAttachVideoSoundButton(video)) {
-          $(video).off('loadedmetadata.jrasSound loadeddata.jrasSound canplay.jrasSound play.jrasSound playing.jrasSound timeupdate.jrasSound durationchange.jrasSound');
+      const $video = $(video);
+      let fallbackTimer = null;
+      let attemptsLeft = 4;
+
+      const stopWaiting = function () {
+        $video.off('.jrasSoundWait');
+        if (fallbackTimer) {
+          clearTimeout(fallbackTimer);
+          fallbackTimer = null;
         }
       };
-      $(video).on('loadedmetadata.jrasSound loadeddata.jrasSound canplay.jrasSound play.jrasSound playing.jrasSound timeupdate.jrasSound durationchange.jrasSound', tryAttach);
-      $(video).on('loadstart.jrasSound', function () {
+
+      const tryAttach = function () {
+        if (!tryAttachVideoSoundButton(video)) { return }
+        stopWaiting();
+      };
+
+      $video.on('loadedmetadata.jrasSoundWait loadeddata.jrasSoundWait canplay.jrasSoundWait durationchange.jrasSoundWait playing.jrasSoundWait', tryAttach);
+      $video.on('loadstart.jrasSound', function () {
         if (video.dataset) {
           delete video.dataset.jrasSoundHasAudio;
         }
       });
+
+      const scheduleFallback = function () {
+        if (attemptsLeft <= 0) { return }
+        attemptsLeft -= 1;
+        fallbackTimer = setTimeout(function () {
+          fallbackTimer = null;
+          tryAttach();
+          scheduleFallback();
+        }, 1200);
+      };
+      scheduleFallback();
     }
 
     function isVideoInContentContainer(video) {
       if (!video) { return false }
-      return $(video).closest('div.content-container, div#post_list').length > 0;
+      return $(video).closest('div.content-container, div#post_list, div.post_comment_list').length > 0;
     }
 
     function intersectRects(a, b) {
@@ -4172,7 +4354,9 @@ const JRAS_CurrVersion = '2.5.11';
         right: right,
         bottom: bottom,
         width: right - left,
-        height: bottom - top
+        height: bottom - top,
+        fullWidth: a.width,
+        fullHeight: a.height
       };
     }
 
@@ -4180,10 +4364,8 @@ const JRAS_CurrVersion = '2.5.11';
       if (!video || !video.getBoundingClientRect || !document.contains(video)) { return null }
       if (video.getClientRects && video.getClientRects().length === 0) { return null }
 
-      let visibleRect = video.getBoundingClientRect();
-      if (visibleRect.width <= 0 || visibleRect.height <= 0) { return null }
-
-      visibleRect = intersectRects(visibleRect, {
+      const videoRect = video.getBoundingClientRect();
+      let visibleRect = intersectRects(videoRect, {
         left: 0,
         top: 0,
         right: win.innerWidth || document.documentElement.clientWidth || 0,
@@ -4191,16 +4373,26 @@ const JRAS_CurrVersion = '2.5.11';
       });
       if (!visibleRect) { return null }
 
+      if (video.checkVisibility && !video.checkVisibility({ checkVisibilityCSS: true })) { return null }
+
       let parent = video.parentElement;
       while (parent && parent !== document.body && parent !== document.documentElement) {
         const style = win.getComputedStyle ? win.getComputedStyle(parent) : null;
-        if (style && style.display === 'none') { return null }
-        if (style && style.visibility === 'hidden') { return null }
+        if (style && (style.display === 'none' || style.visibility === 'hidden')) { return null }
         const overflow = style ? `${style.overflow} ${style.overflowX} ${style.overflowY}` : '';
         if (/(auto|scroll|hidden|clip)/.test(overflow)) {
           const parentRect = parent.getBoundingClientRect();
+          // видео целиком помещается в предка - обрезки нет
+          if (parentRect.width > 0 && parentRect.height > 0 &&
+              (videoRect.left >= parentRect.left && videoRect.right <= parentRect.right &&
+               videoRect.top >= parentRect.top && videoRect.bottom <= parentRect.bottom)) {
+            break;
+          }
+          // иначе ограничиваем видимую область границами обрезающего предка
+          // (article.post-normal с overflow:hidden и ограниченной высотой)
           visibleRect = intersectRects(visibleRect, parentRect);
           if (!visibleRect) { return null }
+          break;
         }
         parent = parent.parentElement;
       }
@@ -4213,14 +4405,14 @@ const JRAS_CurrVersion = '2.5.11';
       if (!visibleRect) { return false }
       if (!$.isNumeric(minVisibleRatio)) { return true }
 
-      const videoRect = video.getBoundingClientRect();
-      const videoArea = videoRect.width * videoRect.height;
-      if (videoArea <= 0) { return false }
+      const videoArea = visibleRect.fullWidth * visibleRect.fullHeight;
+      if (!videoArea || videoArea <= 0) { return false }
       return (visibleRect.width * visibleRect.height) / videoArea >= minVisibleRatio;
     }
 
     this.initControls = function ($nodes) {
       if (!userOptions.val('videoSoundOptions')) { return }
+      markVideoListDirty();
       const $scope = $nodes ? $nodes : $('body');
       const $videos = $scope.is('video') ? $scope : $scope.find('video');
       $videos.each(function () {
@@ -4244,6 +4436,7 @@ const JRAS_CurrVersion = '2.5.11';
       });
       initCommentVideoSoundObserver($nodes);
       handleScreenMiddleAutoSound();
+      applySoundChanges();
     };
 
     function initCommentVideoSoundObserver($nodes) {
@@ -4264,7 +4457,7 @@ const JRAS_CurrVersion = '2.5.11';
       const $scope = $nodes ? $nodes : $('body');
       const $videos = $scope.is('video') ? $scope : $scope.find('video');
       $videos.each(function () {
-        if ($(this).closest('div.post_comment_list').length === 0 || !isVideoInContentContainer(this)) { return }
+        if (!isContentVideo(this)) { return }
         observeOnce(this, videoSoundCommentObserver, 'jrasSoundCommentObserved');
       });
     }
@@ -4359,18 +4552,6 @@ const JRAS_CurrVersion = '2.5.11';
       findPostContainers().each(function () {
         observePostContainerForSound(this);
       });
-
-      const postList = document.getElementById('post_list') || document.body;
-      const observer = new MutationObserver(function (mutations) {
-        mutations.forEach(function (mutation) {
-          if (mutation.type !== 'childList' || !mutation.addedNodes.length) { return }
-          const $posts = findPostContainers($(mutation.addedNodes));
-          $posts.each(function () {
-            observePostContainerForSound(this);
-          });
-        });
-      });
-      observer.observe(postList, { childList: true, subtree: true });
     }
 
     function initVideoSoundVideoScrollObserver() {
@@ -4385,43 +4566,159 @@ const JRAS_CurrVersion = '2.5.11';
       });
     }
 
-    this.subscribe = function () {
-      const observer = new MutationObserver(function (mutations) {
-        mutations.forEach(function (mutation) {
-          if (mutation.type !== 'childList' || !mutation.addedNodes.length) { return }
-          controller.initControls($(mutation.addedNodes));
-        });
+    this.observePosts = function ($nodes) {
+      if (!userOptions.val('videoSoundOptions')) { return }
+      if (!videoSoundScrollObserver) { return }
+      findPostContainers($nodes).each(function () {
+        observePostContainerForSound(this);
       });
-      observer.observe(document.body, { childList: true, subtree: true });
     };
 
     function canAutoUnmuteVideo(video) {
-      if (video.dataset && video.dataset.jrasSoundHasAudio === '1') {
-        return true;
-      }
+      return hasVideoSound(video);
+    }
+
+    function hasVideoSound(video) {
+      if (!video) { return false }
+      if (video.dataset && video.dataset.jrasSoundHasAudio === '1') { return true }
       const $btn = $(video).data('jrasSoundBtn');
-      if ($btn && $btn.length) {
-        return true;
-      }
+      if ($btn && $btn.length) { return true }
       return getVideoSoundState(video) === 'yes';
     }
 
-    function muteOtherVideos(activeVideo) {
+    // --- защита звука для постов с указанными тегами -------------------------
+
+    function getProtectTags() {
+      const raw = userOptions.val('videoSoundProtectTagged');
+      if (typeof raw !== 'string' || raw.trim() === '') { return [] }
+      const retVal = [];
+      const parts = raw.split(',');
+      for (const part of parts) {
+        const tag = normalizeBlockText(part);
+        if (tag !== '' && !retVal.includes(tag)) { retVal.push(tag) }
+      }
+      return retVal;
+    }
+
+    function getPostTags(post) {
+      const retVal = [];
+      $(post).find('h2.taglist a, strong.taglist a').each(function () {
+        const tag = normalizeBlockText($(this).text()).toLowerCase();
+        if (tag !== '' && retVal.indexOf(tag) === -1) { retVal.push(tag) }
+      });
+      return retVal;
+    }
+
+    function isTaggedPostProtected(post) {
+      if (!post) { return false }
+      const protectTags = getProtectTags();
+      if (!protectTags.length) { return false }
+      const postTags = getPostTags(post);
+      if (!postTags.length) { return false }
+      for (const protectTag of protectTags) {
+        if (isBlockedValue(protectTag, postTags, true)) { return true }
+      }
+      return false
+    }
+
+    function isCommentVideo(video) {
+      if (!video) { return true }
+      if ($(video).closest('div.post_comment_list').length > 0) { return true }
+      return $(video).closest('.video_gif_holder').length > 0;
+    }
+
+    // Пост, внутри которого лежит видео вместе с комментариями
+    function isPostOnScreen(post) {
+      if (!post) { return false }
+      const rect = post.getBoundingClientRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) { return false }
+      return rect.bottom > 0 && rect.top < (win.innerHeight || document.documentElement.clientHeight || 0);
+    }
+
+    function isVideoSoundProtected(video) {
+      if (!video) { return false }
+      const post = findPostContainerFor(video);
+      if (!post) { return false }
+      return isTaggedPostProtected(post) && isPostOnScreen(post);
+    }
+
+    function pickClosestToCenter(videos) {
+      const midY = (win.innerHeight || document.documentElement.clientHeight || 0) / 2;
+      let retVal = null;
+      let bestDistance = Infinity;
+      for (const video of videos) {
+        const rect = getVideoActualVisibleRect(video);
+        if (!rect) { continue }
+        const distance = Math.abs((rect.top + rect.bottom) / 2 - midY);
+        if (distance < bestDistance) {
+          retVal = video;
+          bestDistance = distance;
+        }
+      }
+      return retVal;
+    }
+
+    function canAutoUnmuteAtAll() {
+      return !userOptions.val('autoUnmuteVideoNone');
+    }
+
+    function canAutoUnmuteVideoInMode(video) {
+      const post = findPostContainerFor(video);
+      if (post && protectedPostUserOverrides.has(post)) { return false }
+      if (!isCommentVideo(video)) { return true }
+      return !isTaggedPostProtected(post);
+    }
+
+    function muteOffscreenProtectedPosts() {
+      findPostContainers().each(function () {
+        if (isPostOnScreen(this)) { return }
+        protectedPostUserOverrides.delete(this);
+        if (!isTaggedPostProtected(this)) { return }
+        $(this).find('video').each(function () {
+          if (!isVideoInContentContainer(this)) { return }
+          if (currentScreenMiddleVideo === this) { currentScreenMiddleVideo = null }
+          setVideoMutedTracked(this, true);
+        });
+      });
+    }
+
+    function applySoundChanges() {
+      const videos = getCachedVideos();
+      const unmuted = [];
+      for (const video of videos) {
+        if (!video || video.ended) { continue }
+        if (!hasVideoSound(video)) { continue }
+        if (!video.muted && video.volume > 0) { unmuted.push(video) }
+      }
+      if (unmuted.length < 2) { return }
+      // звук у ближайшего к центру, остальные глушим
+      const owner = pickClosestToCenter(unmuted);
+      for (const video of unmuted) {
+        if (video !== owner) { setVideoMutedTracked(video, true) }
+      }
+    }
+
+    function muteOtherVideos(activeVideo, userInitiated) {
       $('video').each(function () {
         if (this === activeVideo) { return }
         if (!isVideoInContentContainer(this)) { return }
         if (!this.muted) {
-          setVideoMutedAuto(this, true);
+          if (userInitiated) {
+            const post = findPostContainerFor(this);
+            if (isTaggedPostProtected(post)) { protectedPostUserOverrides.add(post) }
+          }
+          setVideoMutedTracked(this, true);
         }
       });
     }
 
     function ensureVideoSoundOn(video) {
-      if ((userOptions.val('autoUnmuteVideoNone'))) { return }
+      if (!canAutoUnmuteAtAll()) { return }
+      if (!canAutoUnmuteVideoInMode(video)) { return }
       if (!isVideoInContentContainer(video)) { return }
-      if (!isVideoActuallyVisible(video)) { return }
       if (!video || !canAutoUnmuteVideo(video)) { return }
       if (!video.muted && video.volume > 0) { return }
+      if (!isVideoActuallyVisible(video)) { return }
       const wasPlaying = !video.paused && !video.ended;
       muteOtherVideos(video);
       const targetVolume = getTargetVideoSoundVolume();
@@ -4436,7 +4733,10 @@ const JRAS_CurrVersion = '2.5.11';
         video.currentTime = 0;
       }
       if (wasPlaying || shouldRestart) {
-        video.play();
+        const playPromise = video.play();
+        if (playPromise && typeof playPromise.catch === 'function') {
+          playPromise.catch(function () { });
+        }
       }
     }
 
@@ -4472,7 +4772,9 @@ const JRAS_CurrVersion = '2.5.11';
         if (videoSoundScreenMiddleRaf) { return }
         videoSoundScreenMiddleRaf = win.requestAnimationFrame(function () {
           videoSoundScreenMiddleRaf = null;
+          muteOffscreenProtectedPosts();
           handleScreenMiddleAutoSound();
+          applySoundChanges();
         });
       };
       $(window).on('scroll', onScroll);
@@ -4492,20 +4794,187 @@ const JRAS_CurrVersion = '2.5.11';
       ensureVideoSoundOn(video);
     }
 
+    let cachedVideos = null;
+
+    function markVideoListDirty() {
+      cachedVideos = null;
+    }
+
+    function isContentVideo(video) {
+      return !!video && isVideoInContentContainer(video);
+    }
+
+    function getCachedVideos() {
+      if (!cachedVideos) {
+        const arr = [];
+        $('video').each(function () {
+          if (isContentVideo(this)) { arr.push(this) }
+        });
+        cachedVideos = arr;
+      }
+      return cachedVideos;
+    }
+
+    function findPostContainerFor(video) {
+      if (!video) { return null }
+      const $post = $(video).closest('div[id^=postContainer].postContainer, div.postContainer');
+      return $post.length ? $post.get(0) : null;
+    }
+
+    function findClosestToCenterVideo() {
+      const midY = (win.innerHeight || document.documentElement.clientHeight || 0) / 2;
+      const videos = getCachedVideos();
+      let best = null;
+      let bestDistance = Infinity;
+      for (const video of videos) {
+        if (!video || video.ended) { continue }
+        if (!hasVideoSound(video)) { continue }
+        const rect = getVideoActualVisibleRect(video);
+        if (!rect) { continue }
+        const distance = Math.abs((rect.top + rect.bottom) / 2 - midY);
+        if (distance < bestDistance ||
+            (distance === bestDistance && best && rect.top < best.top)) {
+          best = { video: video, top: rect.top, distance: distance };
+          bestDistance = distance;
+        }
+      }
+      return best ? best.video : null;
+    }
+
+    function findPostFallbackVideo() {
+      const viewportHeight = win.innerHeight || document.documentElement.clientHeight || 0;
+      const midY = viewportHeight / 2;
+      let bestCoveringPost = null;
+      let bestCoveringArea = 0;
+      let bestPost = null;
+      let bestArea = 0;
+
+      $('div[id^=postContainer].postContainer').each(function () {
+        const rect = this.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) { return }
+        const visTop = Math.max(rect.top, 0);
+        const visBottom = Math.min(rect.bottom, viewportHeight);
+        if (visBottom <= visTop) { return }
+        const area = (rect.right - rect.left) * (visBottom - visTop);
+        if (rect.top <= midY && rect.bottom >= midY) {
+          if (!bestCoveringPost || area > bestCoveringArea) {
+            bestCoveringPost = this;
+            bestCoveringArea = area;
+          }
+        }
+        if (!bestPost || area > bestArea) {
+          bestPost = this;
+          bestArea = area;
+        }
+      });
+
+      const post = bestCoveringPost || bestPost;
+      if (!post) { return null }
+      const $videos = $(post).find('video').filter(function(){
+        return hasVideoSound(this);
+      });
+      return $videos.length ? $videos.get(0) : null;
+    }
+
+    function findHotkeyTargetVideo() {
+      return findClosestToCenterVideo() || findPostFallbackVideo();
+    }
+
+    function normalizeHotkey(str) {
+      if (typeof str !== 'string') { return '' }
+      const parts = str.toLowerCase().split('+');
+      const keys = [];
+      let ctrl = false;
+      let alt = false;
+      let shift = false;
+      let meta = false;
+      for (const part of parts) {
+        const p = part.trim();
+        if (!p) { continue }
+        if (p === 'ctrl' || p === 'control') { ctrl = true }
+        else if (p === 'alt') { alt = true }
+        else if (p === 'shift') { shift = true }
+        else if (p === 'meta' || p === 'cmd' || p === 'win') { meta = true }
+        else { keys.push(p) }
+      }
+      const order = [];
+      if (ctrl) { order.push('ctrl') }
+      if (alt) { order.push('alt') }
+      if (shift) { order.push('shift') }
+      if (meta) { order.push('meta') }
+      return order.concat(keys).join('+');
+    }
+
+    function isEditableTarget() {
+      if ($('#jras-prop-gui-dialog .modal-state').prop('checked')) { return true }
+      const elm = document.activeElement;
+      if (!elm) { return false }
+      const tag = (elm.tagName || '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') { return true }
+      if (elm.isContentEditable) { return true }
+      return $(elm).closest('#jras-prop-gui-dialog').length > 0;
+    }
+
+    function matchesVideoSoundHotkey(e) {
+      const configured = normalizeHotkey(userOptions.val('videoSoundHotkey'));
+      if (!configured) { return false }
+
+      const keyboardEvent = e.originalEvent || e;
+      const eventKey = e.key || keyboardEvent.key;
+      const key = eventKey === ' ' ? 'space' : String(eventKey || '').toLowerCase();
+      const press = [];
+      if (e.ctrlKey) { press.push('ctrl') }
+      if (e.altKey) { press.push('alt') }
+      if (e.shiftKey) { press.push('shift') }
+      if (e.metaKey) { press.push('meta') }
+
+      const code = String(e.code || keyboardEvent.code || '');
+      let keyName = key;
+      if (code.indexOf('Key') === 0) { keyName = code.substring(3).toLowerCase() }
+      else if (code.indexOf('Digit') === 0) { keyName = code.substring(5) }
+
+      if (press.concat([key]).join('+') === configured) { return true }
+      return press.concat([keyName]).join('+') === configured;
+    }
+    this.handleHotkey = function (e) {
+      if (!userOptions.val('videoSoundOptions')) { return false }
+      if (isEditableTarget()) { return false }
+      if (!matchesVideoSoundHotkey(e)) { return false }
+      if (e.repeat || (e.originalEvent && e.originalEvent.repeat)) { return true }
+      const $unmuted = $('video').filter(function () {
+        return isVideoInContentContainer(this) && !this.muted && this.volume > 0;
+      });
+      if ($unmuted.length) {
+        $unmuted.each(function () { toggleVideoMute(this) });
+        return true;
+      }
+      const video = findHotkeyTargetVideo();
+      if (!video) { return false }
+      toggleVideoMute(video);
+      return true;
+    };
+
     function findVideoAtScreenMiddle() {
       const midY = (win.innerHeight || document.documentElement.clientHeight || 0) / 2;
       if (!midY) { return null }
-      let target = null;
-      $('video').each(function () {
-        if (!isVideoInContentContainer(this)) { return }
-        const rect = getVideoActualVisibleRect(this);
-        if (!rect) { return }
-        if (rect.top <= midY && rect.bottom >= midY) {
-          target = this;
-          return false;
+
+      let candidate = null;
+      let candidateTop = -Infinity;
+      const videos = getCachedVideos();
+      for (const video of videos) {
+        const rect = video.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) { continue }
+        if (rect.top <= midY && rect.bottom >= midY && rect.top > candidateTop) {
+          candidate = video;
+          candidateTop = rect.top;
         }
-      });
-      return target;
+      }
+      if (!candidate) { return null }
+
+      const visibleRect = getVideoActualVisibleRect(candidate);
+      if (!visibleRect) { return null }
+      if (visibleRect.top <= midY && visibleRect.bottom >= midY) { return candidate }
+      return null;
     }
 
   }
@@ -4702,6 +5171,7 @@ const JRAS_CurrVersion = '2.5.11';
     this.JRAS_GUI_SHOWUSERNAMEDELPOST = {ru: 'Показывать в заблокированном посте ник юзера'};
     this.JRAS_GUI_BLOCKUSERLIST = {ru: 'Заблокированные пользователи'};
     this.JRAS_GUI_BLOCKTAGLIST = {ru: 'Заблокированные теги'};
+    this.JRAS_GUI_BLOCKEXACTMATCH = {ru: 'Сравнивать теги и ники по точному совпадению (без учёта регистра)'};
     this.JRAS_GUI_COLLAPSECOMMENTS = {ru: 'Уменьшать большие комментарии'};
     this.JRAS_GUI_COLLAPSECOMMENTSONLYFULLPOST = {ru: 'Уменьшать большие комментарии только в полном посте'};
     this.JRAS_GUI_COLLAPSECOMMENTWHENSIZE = {ru: 'Уменьшать если размер больше (px)'};
@@ -4716,6 +5186,7 @@ const JRAS_CurrVersion = '2.5.11';
     this.JRAS_GUI_TABCOMMENTS = {ru: 'Комментарии'};
     this.JRAS_GUI_TABSTYLE = {ru: 'Стиль'};
     this.JRAS_GUI_TABEXPIMP = {ru: 'Экспорт/Импорт'};
+    this.JRAS_GUI_TOOLTIPSHOWDELAY = {ru: 'Задержка появления Tooltip\u0027а (мс)'};
     this.JRAS_LOADINGUSERDATA = {ru: 'Загрузка данных...'};
     this.JRAS_SENDPRIVMESS = {ru: 'Отправить сообщение'};
     this.JRAS_ADDFRIEND = {ru: 'Добавить в друзья'};
@@ -4790,6 +5261,8 @@ const JRAS_CurrVersion = '2.5.11';
     this.JRAS_VIDEO_SOUND_MUTE = {ru: 'Выключить звук'};
     this.JRAS_VIDEO_SOUND_UNMUTE = {ru: 'Включить звук'};
     this.JRAS_GUI_RESTARTVIDEOONUNMUTE = {ru: 'При включении звука начинать видео сначала'};
+    this.JRAS_GUI_VIDEOSOUNDHOTKEY = {ru: 'Хоткей вкл/выкл звука (Ctrl+Alt+M, пусто - отключено)'};
+    this.JRAS_GUI_VIDEOSOUNDPROTECTTAGGED = {ru: 'Не выключать звук видео в постах с тегами (через запятую)'};
     this.JRAS_GUI_VIDEOSOUNDMUTEONPOSTSCROLL = {ru: 'Выключать звук когда пост уходит с экрана'};
     this.JRAS_GUI_VIDEOSOUNDMUTEONVIDEOSCROLL = {ru: 'Выключать звук когда видео уходит с экрана'};
     this.JRAS_GUI_AUTOUNMUTEVIDEONONE = {ru: 'Не включать звук автоматически'};
