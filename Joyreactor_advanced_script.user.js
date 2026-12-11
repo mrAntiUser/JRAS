@@ -18,7 +18,7 @@
 // @connect     img10.reactor.cc
 // @require     http://ajax.googleapis.com/ajax/libs/jquery/2.2.0/jquery.min.js
 // @require     https://code.jquery.com/ui/1.11.4/jquery-ui.min.js
-// @version     2.6.0
+// @version     2.7.0
 // @grant       GM.getValue
 // @grant       GM.setValue
 // @grant       GM.listValues
@@ -32,9 +32,19 @@
 // @run-at      document-end
 // ==/UserScript==
 
-const JRAS_CurrVersion = '2.6.0';
+const JRAS_CurrVersion = '2.7.0';
 
 /* RELEASE NOTES
+ 2.7.0
+   + Закреплять сверху окна предка текущего комментария при прокрутке ветки
+     + Закреплённый комментарий разворачивается при наведении, по клику можно перейти к оригиналу
+     + Опция Закреплять ли вообще [true]
+     + Опция Закрепление только для полного поста [false]
+   + Тултип с цепочкой коментов-предков. Значок рядом с датой комментария. По клику на комент-предка можно перейти к нему
+     + Опция Предков в цепочке ответов (0 - выключить) [3]
+     + В предпросмотре ссылок виден текст уже раскрытых комментариев. Для скрытых комментариев ссылка ведёт к оригиналу в посте
+   * При сворачивании длинных комментариев сохраняется весь текст, баг был в определении размера текста
+   * Убраны повторные попытки автораскрытия заминусованных комментариев (Issue-69)
  2.6.0
    + Опция Задержка появления Tooltipа в мс [300]
    + Опция Хоткей включения/выключения звука видео [ctrl+alt+m]
@@ -100,7 +110,7 @@ const JRAS_CurrVersion = '2.6.0';
   const page = new PageData();
   const userUrlsByName = new Map();
   const socialMediaIco = new SocialMediaIcons();
-
+  const autoRevealedCommentLinks = new WeakSet();
 
   const quoteData = {
     $commentContainer: undefined,
@@ -111,6 +121,13 @@ const JRAS_CurrVersion = '2.6.0';
     makeAllUsersCommentsLink: 150,
     showHiddenComments: 500
   }
+
+  const selectors = {
+    comment: 'div[id^=comment].comment',
+    commentAncestorTreeControl: 'div[class^="treeCross"], div[class*=" treeCross"]',
+    blockedCommentNotice: 'div[id^="newToggle_comment"]',
+    commentPreview: '.ui-tooltip, .ui-helper-hidden-accessible, .jras-sticky-comments'
+  };
 
   const userOptions = initOptions();
   userOptions.loadUserData(page.currentUser);
@@ -141,12 +158,14 @@ const JRAS_CurrVersion = '2.6.0';
       makeTreeComments();
       makeAvatarOnOldDesign();
     }
+    makeCommentAncestorTooltips($(selectors.comment));
     makeAllUsersCommentsLink();
 
     userRemove(undefined, userOptions.data.BlockUsers);
     tagRemove(undefined, userOptions.data.BlockTags, true);
 
-    subscribeShowComment();
+    const scheduleStickyListRefresh = initStickyComments();
+    subscribeShowComment(scheduleStickyListRefresh);
 
     dynamicStyle();
 
@@ -178,8 +197,11 @@ const JRAS_CurrVersion = '2.6.0';
         avatarHeight: { dt: null, propData: function(){return { def: 35, type: 'number', min: 5, max: 300}}},
         makeTreeComments: { dt: null, propData: function(){return { def: true, type: 'checkbox'}}},
         treeCommentsOnlyFullPost: { dt: null, propData: function(){return { def: false, type: 'checkbox'}}},
+        stickyComments: { dt: null, propData: function(){return { def: true, type: 'checkbox'}}},
+        stickyCommentsOnlyFullPost: { dt: null, propData: function(){return { def: false, type: 'checkbox'}}},
         whenCollapseMakeRead: { dt: null, propData: function(){return { def: true, type: 'checkbox'}}},
         tooltipShowDelay: { dt: null, propData: function(){return { def: 300, type: 'number', min: 0, max: 999}}},
+        commentAncestorCount: { dt: null, propData: function(){return { def: 3, type: 'number', min: 0, max: 20}}},
         isToBeLoadingUserData: { dt: null, propData: function(){return { def: true, type: 'checkbox'}}},
         hideUserAwardsWhen: { dt: null, propData: function(){return { def: 60, type: 'combobox'}},
           values: function(){const retVal = {}; for(let i = 0; i < 101; i += 5){ if (i != 0 && i < 20){continue} retVal[i] = i} return retVal}},
@@ -593,7 +615,7 @@ const JRAS_CurrVersion = '2.6.0';
       ? $(selectors)
       : $srcElm.find(selectors);
     if ($selElmts.length == 0) { return }
-    makeAllPreviewTooltip($selElmts);
+    makeAllPreviewTooltip($selElmts.not('.comment_show'));
   }
 
   function makeAllTagTooltip(){
@@ -929,21 +951,24 @@ const JRAS_CurrVersion = '2.6.0';
     }
     const $selElmts = ($inElm === undefined)
         ? $('div[id^=comment].comment.hidden a.comment_show')
-        : $inElm.find('a.comment_show')
+        : $inElm.find('a.comment_show').add($inElm.filter('a.comment_show'))
       ;
     $selElmts.each(function(idx, elm){
+      if (autoRevealedCommentLinks.has(elm) || $(elm).closest(selectors.commentPreview).length) { return }
+      autoRevealedCommentLinks.add(elm);
       setTimeout(function(){
+        const $link = $(elm);
+        const $body = $link.closest('div.txt[id^=comment_txt_]');
+        const $comment = $body.parent('div[id^=comment].comment.hidden');
+        if (!userOptions.val('showHiddenComments') || !elm.isConnected || !$link.is('a.comment_show')
+          || !$comment.length || $link.closest(selectors.commentPreview).length){
+          autoRevealedCommentLinks.delete(elm);
+          return;
+        }
         elm.click();
         if (userOptions.val('showHiddenCommentsMark')){
-          let $parElm = $(elm).parent('div[id^=comment].txt');
-          if (page.isNewDesign && userOptions.val('collapseComments')){
-            $parElm = $(elm).parent().parent('div[id^=comment].txt');
-            if (userOptions.val('collapseCommentsOnlyFullPost') && !page.pageIs('post')){
-              $parElm = $(elm).parent('div[id^=comment].txt');
-            }
-          }
-          $parElm.addClass('jras-hidden-comm-color');
-          $parElm.parent('div[id^=comment].comment').addClass('jras-hidden-comm-bg');
+          $comment.children('div.txt').addClass('jras-hidden-comm-color');
+          $comment.addClass('jras-hidden-comm-bg');
         }
       }, delay.showHiddenComments * idx);
     })
@@ -1022,59 +1047,52 @@ const JRAS_CurrVersion = '2.6.0';
       })
     };
 
-    let selector;
-    if (page.isNewDesign){
-      selector = ':not(.comments_bottom)';
-    } else{
-      if ($(elm).height() < userOptions.val('collapseCommentWhenSize')){
-        return;
-      }
-      selector = ':not(.reply-link)';
-    }
-
-    const $newDiv = $(elm).prepend('<div id="jras-commSizer-newBody" style="overflow: hidden;"></div>')
-      .find('#jras-commSizer-newBody');
-
-    let $child = $(elm).find(' > :first-child').next();
-    while($child.is(selector)){
-
-      $newDiv.append($child);
-      $child = $(elm).find(' > :first-child').next();
-    }
+    const $body = $(elm);
+    if ($body.children('#jras-commSizer-newBody').length
+      || (!page.isNewDesign && $body.height() < userOptions.val('collapseCommentWhenSize'))) { return }
+    const boundary = markCommentSignature($body);
+    const $nodes = $body.contents();
+    const $message = boundary ? $nodes.slice(0, $nodes.index(boundary)) : $nodes;
+    const $newDiv = $('<div id="jras-commSizer-newBody" style="overflow: hidden;"></div>')
+      .append($message).prependTo($body);
     makeBody($newDiv);
 
   }
 
-  function subscribeShowComment(){
+  function subscribeShowComment(scheduleStickyListRefresh){
     const observer = new MutationObserver(function(mutations){
       mutations.forEach(function(mutation){
+        if ($(mutation.target).closest(selectors.commentPreview).length){ return }
         if (mutation.type === 'childList'){
+          const $addedNodes = $(mutation.addedNodes).not(selectors.commentPreview);
+          if (!$addedNodes.length) { return }
           setTimeout(function () {
 
             if (userOptions.val('showUTOnComment')) {
-              makeUserTooltips($(mutation.addedNodes).find('span.reply-link > a:first-child'), 'a');
+              makeUserTooltips($addedNodes.find('span.reply-link > a:first-child'), 'a');
             }
-            makeExtendedGifLinks($(mutation.addedNodes));
-            videoSoundController.initControls($(mutation.addedNodes));
-            videoSoundController.observePosts($(mutation.addedNodes));
+            makeExtendedGifLinks($addedNodes);
+            videoSoundController.initControls($addedNodes);
+            videoSoundController.observePosts($addedNodes);
             const blockNamesToCheck = readBlockList(userOptions.data.BlockUsers);
-            for (const itm of mutation.addedNodes) {
-              removeRedirectLink($(itm));
-              showHiddenComments($(itm));
-              correctOldReactorLink($(itm));
-              previewReactorLink($(itm));
+            for (const itm of $addedNodes) {
+              const $added = $(itm);
+              removeRedirectLink($added);
+              showHiddenComments($added);
+              correctOldReactorLink($added);
+              previewReactorLink($added);
 
               if (userOptions.val('collapseComments')
                 && !userOptions.val('collapseCommentsOnlyFullPost')
                 //&& !page.isChrome // в хроме не работает. Не хочу разбираться возвращает хз какой height
               ) {
-                $(itm).find('div[id^=comment].comment>div[id^=comment_txt_].txt').each(function (idx, elm) {
+                $added.find('div[id^=comment].comment>div[id^=comment_txt_].txt').each(function (idx, elm) {
                   makeCommentSizer(elm);
                 })
               }
 
-              if ($(itm).is('div[id^=comment_list_post].comment_list_post')) {
-                $(itm).find('div[id^=comment].comment').each(function (idx, elm) {
+              if ($added.is('div[id^=comment_list_post].comment_list_post')) {
+                $added.find(selectors.comment).each(function (idx, elm) {
                   if (userOptions.val('makeQuotesOnComments')) {
                     makeQuotesNode($(elm), elm.id.replace('comment', ''));
                   }
@@ -1095,7 +1113,10 @@ const JRAS_CurrVersion = '2.6.0';
                   };
                 })
               }
-              $(itm).find('span.reply-link > a.comment_username').filter(function () {
+              makeCommentAncestorTooltips($added.find(selectors.comment)
+                .add($added.filter(selectors.comment))
+                .add($added.filter('div[id^=comment_txt_]').parent(selectors.comment)));
+              $added.find('span.reply-link > a.comment_username').filter(function () {
                 return isBlockedValue($(this).text(), blockNamesToCheck, strictUserCompare());
               }).closest('div[id^=comment_txt_].txt').each(function (idx, elm) {
                 const currUser = normalizeBlockText($(elm).find('span.reply-link > a.comment_username').first().text());
@@ -1104,6 +1125,7 @@ const JRAS_CurrVersion = '2.6.0';
               })
             }
             correctPageHeight();
+            if (scheduleStickyListRefresh){ scheduleStickyListRefresh() }
           }, 10);
 
         }
@@ -1126,6 +1148,190 @@ const JRAS_CurrVersion = '2.6.0';
     observeList(document.getElementById('post_list') || document.body);
   }
 
+  function initStickyComments(){
+    if (!userOptions.val('stickyComments')
+      || (userOptions.val('stickyCommentsOnlyFullPost') && !page.pageIs('post') && !page.pageIs('discussion'))){
+      return
+    }
+
+    const stickyGap = 30;
+    const $topbar = $('#topbar.topbar_wr');
+    const $panel = $('<div class="jras-sticky-comments"></div>').appendTo('body');
+    const $rows = $('<div></div>').appendTo($panel);
+    const $measure = $('<div class="jras-sticky-comment jras-sticky-comment-measure" aria-hidden="true"></div>').appendTo($panel);
+    let pinned = null;
+    let pinnedChanged = false;
+    let lists = [];
+    let listsChanged = true;
+    let frame;
+
+    const getRowHeight = function(){
+      return $measure[0].getBoundingClientRect().height;
+    };
+
+    const getTop = function(){
+      return $topbar.css('position') === 'fixed' ? Math.max(0, $topbar[0].getBoundingClientRect().bottom) : 0;
+    };
+
+    const animateStickyComment = function($row, $preview, e){
+      const expand = e.type === 'mouseenter' || e.type === 'focusin'
+        || $row.is(':hover') || (e.relatedTarget && $.contains($row[0], e.relatedTarget));
+      $preview.stop(true);
+      const height = $preview[0].getBoundingClientRect().height;
+      $row.addClass('jras-sticky-comment-expanded');
+      $preview.css('height', '');
+      const targetHeight = expand ? Math.max(getRowHeight(), $preview[0].getBoundingClientRect().height) : getRowHeight();
+      $preview.height(height).animate({height: targetHeight}, 100, function(){
+        $row.toggleClass('jras-sticky-comment-expanded', !!expand);
+        $preview.css('height', '');
+      });
+    };
+
+    const makeRow = function(comment){
+      const $original = $(comment);
+      const cornerStyles = ['border-top-left-radius', 'border-top-right-radius',
+        'border-bottom-right-radius', 'border-bottom-left-radius'];
+      const $copy = $original.clone().removeAttr('id').attr('inert', '')
+        .css($original.css(['font-family', 'font-size', 'font-style', 'font-weight', 'line-height', 'color']))
+        .css($original.css(cornerStyles));
+      for (const property of ['margin-left', 'margin-right', 'margin-bottom', 'width', 'box-sizing']){
+        $copy[0].style.removeProperty(property);
+      }
+      $copy.children('div.treeCross, div.treeCross-new, div.treeCross-old').remove();
+      $copy.find('.jras-comment-ancestors-trigger').remove();
+      const $originalBody = $original.children('div.txt');
+      const bodyCorners = $originalBody.css(cornerStyles);
+      const $body = $copy.children('div.txt');
+      if (bodyCorners){ $body.css(bodyCorners) }
+      const textSelector = page.isNewDesign ? 'div:not(.comments_bottom)' : 'span';
+      const $text = $body.children('#jras-commSizer-newBody').first();
+      const $content = $text.length ? $text : $body.children(textSelector)
+        .not('.reply-link, .comment_rating, .jras-comment-sizer, .jras-comment-expand-all').first();
+      if ($content.length){
+        const $full = $('<div class="jras-sticky-comment-content"></div>').insertBefore($content).append($content);
+        const $summary = $content.clone();
+        $summary.find('p, div, li, blockquote, br').after(' ');
+        $('<div class="jras-sticky-comment-text"></div>')
+          .text($summary.text().replace(/\s+/g, ' ').trim())
+          .insertBefore($full);
+      }
+      $copy.find('#jras-commSizer-newBody').addClass('jras-sticky-comment-body');
+      $copy.find('[id]').removeAttr('id');
+      $copy.find('video, audio').removeAttr('autoplay');
+      const $row = $('<div class="jras-sticky-comment" role="button" tabindex="0"></div>')
+        .css($original.css('border-radius') === '0px' && bodyCorners ? bodyCorners : $original.css(cornerStyles))
+        .attr('aria-label', lng.getVal('JRAS_STICKYCOMMENTS_GOTO') + ' ' + comment.id.replace('comment', ''));
+      const $preview = $('<div class="jras-sticky-comment-preview"></div>').append($copy).appendTo($row);
+      $row.on('mouseenter mouseleave focusin focusout', function(e){
+        animateStickyComment($row, $preview, e);
+      });
+      $row.click(function(){
+        const offset = getTop() + getRowHeight();
+        win.scrollBy(0, comment.getBoundingClientRect().top - offset);
+      });
+      return $row.on('keydown', function(e){
+        if (e.key === 'Enter' || e.key === ' '){
+          e.preventDefault();
+          $row.trigger('click');
+        }
+      });
+    };
+
+    const update = function(){
+      frame = undefined;
+      if (listsChanged){
+        refreshLists();
+        listsChanged = false;
+      }
+      const top = getTop();
+      const rowHeight = getRowHeight();
+      const rowBottom = top + rowHeight;
+      const readingTop = rowBottom + stickyGap;
+      let next = null;
+      let rowPosition;
+      for (const list of lists){
+        const rect = list.getBoundingClientRect();
+        if (rect.top > top || rect.bottom <= top){ continue }
+
+        for (const comment of list.querySelectorAll(selectors.comment)){
+          const bounds = comment.getBoundingClientRect();
+          if (!bounds.height){ continue }
+          const parentList = comment.parentElement;
+          if (parentList.id.indexOf('comment_list_comment_') === 0
+            && bounds.top >= parentList.getBoundingClientRect().bottom){ continue }
+          const parent = getCommentParent(comment);
+          if (!parent){
+            if (bounds.top > top){ break }
+            const replies = comment.nextElementSibling;
+            const hasReplies = replies && replies.id.indexOf('comment_list_comment_') === 0 && replies.offsetHeight;
+            next = hasReplies && bounds.bottom <= readingTop ? comment : null;
+            continue
+          }
+          if (bounds.top > readingTop){ break }
+          next = parent;
+        }
+        if (next && next.nextElementSibling.getBoundingClientRect().bottom <= rowBottom){
+          let parent = getCommentParent(next);
+          next = null;
+          for (; parent; parent = getCommentParent(parent)){
+            const bounds = parent.getBoundingClientRect();
+            if (bounds.top <= top && bounds.bottom <= readingTop
+              && parent.nextElementSibling.getBoundingClientRect().bottom > rowBottom){
+              next = parent;
+              break
+            }
+          }
+        }
+        if (next){
+          const bounds = next.getBoundingClientRect();
+          rowPosition = {marginLeft: bounds.left - rect.left, width: bounds.width};
+        }
+        $panel.css({top: top, left: rect.left, width: rect.width});
+        break
+      }
+
+      if (next !== pinned){
+        pinnedObserver.disconnect();
+        pinned = next;
+        if (pinned){
+          pinnedObserver.observe(pinned, {attributes: true, childList: true, characterData: true, subtree: true});
+        }
+        pinnedChanged = true;
+        $panel.toggleClass('jras-sticky-comments-visible', !!pinned);
+      }
+      if (pinnedChanged){
+        $rows.empty();
+        if (pinned){ $rows.append(makeRow(pinned)) }
+        pinnedChanged = false;
+      }
+      if (next){ $rows.children().css(rowPosition) }
+    };
+
+    const scheduleUpdate = function(){
+      if (frame === undefined){ frame = win.requestAnimationFrame(update) }
+    };
+    const pinnedObserver = new MutationObserver(function(){
+      pinnedChanged = true;
+      scheduleUpdate();
+    });
+    const resizeObserver = new ResizeObserver(scheduleUpdate);
+    resizeObserver.observe($measure[0]);
+    if ($topbar.length){ resizeObserver.observe($topbar[0]) }
+    const refreshLists = function(){
+      const next = Array.from(document.querySelectorAll('div.post_comment_list'));
+      lists.filter(list => !next.includes(list)).forEach(list => resizeObserver.unobserve(list));
+      next.filter(list => !lists.includes(list)).forEach(list => resizeObserver.observe(list));
+      lists = next;
+    };
+
+    $(win).on('scroll.jrasStickyComments resize.jrasStickyComments', scheduleUpdate);
+    scheduleUpdate();
+    return function(){
+      listsChanged = true;
+      scheduleUpdate();
+    };
+  }
+
   function makeTreeComments(){
     if(userOptions.val('makeTreeComments')){
       setTimeout(function(){
@@ -1142,6 +1348,167 @@ const JRAS_CurrVersion = '2.6.0';
     for(let i = 0; i < count; i++){
       $element.fadeTo('fast', 0.3).fadeTo('fast', 1.0);
     }
+  }
+
+  function getCommentParent(comment){
+    const replies = comment.parentElement;
+    if (!replies || !replies.id.startsWith('comment_list_comment_')) { return null }
+    const parent = replies.previousElementSibling;
+    return parent && parent.matches('div.comment[id^=comment]') ? parent : null;
+  }
+
+  function markCommentSignature($body){
+    const $nodes = $body.contents();
+    const marker = $nodes.toArray().find(node => node.nodeType === 8 && node.data === 'jras-comment-signature');
+    if (marker) { return marker }
+    const $footer = $body.children('.comments_bottom, .reply-link').first();
+    if (!$footer.length) { return null }
+    let start = $footer[0];
+    if ($footer.is('.reply-link')){
+      start = $footer.prev('.jras-comment-date')[0] || start;
+      for (let node = start.previousSibling; node; node = node.previousSibling){
+        if (node.nodeType !== 3) { continue }
+        const dateOffset = node.data.search(/ — \d{1,2}:\d{2}/);
+        const offset = dateOffset >= 0 ? dateOffset : node.data.lastIndexOf(' — ');
+        if (offset < 0) { continue }
+        start = offset ? node.splitText(offset) : node;
+        break;
+      }
+    }
+    return start.parentNode.insertBefore(document.createComment('jras-comment-signature'), start);
+  }
+
+  function makeCommentAncestorTooltips($comments){
+    const count = Math.min(20, Math.floor(Number(userOptions.val('commentAncestorCount'))));
+    if (!(count > 0)) { return }
+    $comments.each(function(){
+      if ($(this).closest(selectors.commentPreview).length || !getCommentParent(this)) { return }
+      const comment = this;
+      const $body = $(comment).children('div.txt[id^=comment_txt_]');
+      if ($body.find('.jras-comment-ancestors-trigger').length) { return }
+      const signature = markCommentSignature($body);
+      if (!signature) { return }
+      const label = lng.getVal('JRAS_COMMENT_ANCESTORS');
+      const $trigger = $('<button type="button" class="jras-comment-ancestors-trigger"></button>')
+        .attr('aria-label', label);
+      const $footer = $(signature.nextSibling).filter('.comments_bottom');
+      const $date = page.isNewDesign ? $footer.find('span.comment_date').first() : $();
+      if (page.isNewDesign || page.isSchemeLight()) { $trigger.css('opacity', 0.5) }
+      if ($date.length){
+        $trigger.insertAfter($date);
+      } else if ($footer.length){
+        $footer.prepend($trigger);
+      } else {
+        $trigger.insertAfter(signature);
+      }
+      let ancestors = [];
+      makeTooltips($trigger, function(event, ui){
+        $('div.ui-tooltip').not(ui.tooltip).remove();
+        const $chain = $('<div class="jras-comment-ancestor-chain"></div>');
+        let $level = $chain;
+        ancestors.forEach(function(ancestor, index){
+          const $original = $(ancestor);
+          if (index > 0) {
+            $level = $('<div class="comment_list"></div>').appendTo($level);
+          }
+          cloneCommentAncestor($original)
+            .on('click', function(event){
+              if (event.originalEvent?.isTrusted !== true) { return }
+              const $tooltip = $(this).closest('.ui-tooltip');
+              $trigger.tooltip('close');
+              $tooltip.remove();
+              $('html, body').animate({scrollTop: $original.offset().top - win.innerHeight / 4})
+                .promise().done(function(){ blinkElement($original, 3) });
+            }).appendTo($level);
+        });
+        ui.tooltip.find('.ui-tooltip-content').addClass('post_comment_list').empty().append($chain);
+
+        const bounds = comment.getBoundingClientRect();
+        const above = Math.max(0, bounds.top);
+        const below = Math.max(0, win.innerHeight - bounds.bottom);
+        const openAbove = above >= ui.tooltip.outerHeight() || above >= below;
+        ui.tooltip.css('max-height', Math.min(win.innerHeight * .75, openAbove ? above : below));
+        ui.tooltip.position({
+          of: comment,
+          my: openAbove ? 'left bottom' : 'left top',
+          at: openAbove ? 'left top' : 'left bottom',
+          collision: 'fit none'
+        });
+        const oldestAncestor = ancestors[0];
+        const oldestCopy = $chain.children('.jras-comment-ancestor-copy')[0];
+        if (oldestAncestor && oldestCopy){
+          const popup = ui.tooltip[0].getBoundingClientRect();
+          const inset = oldestCopy.getBoundingClientRect().left - popup.left;
+          const alignedLeft = oldestAncestor.getBoundingClientRect().left - inset;
+          const maxLeft = document.documentElement.clientWidth - popup.width;
+          ui.tooltip.offset({left: win.pageXOffset + Math.max(0, Math.min(alignedLeft, maxLeft))});
+        }
+      }, true, {
+        items: 'button',
+        tooltipClass: 'jras-comment-ancestors-tooltip',
+        track: false,
+        position: {of: comment, my: 'left bottom', at: 'left top', collision: 'fit none'},
+        content: function(){
+          ancestors = [];
+          let parent = getCommentParent(comment);
+          for (let index = 0; parent && index < count; index++, parent = getCommentParent(parent)){
+            const $parent = $(parent);
+            const $body = $parent.children('div.txt[id^=comment_txt_]');
+            if ($body.length && ($body.css('display') !== 'none'
+              || $parent.children(selectors.blockedCommentNotice).length)){
+              ancestors.push(parent);
+            }
+          }
+          ancestors.reverse();
+          return ancestors.length ? label : '';
+        }
+      });
+    });
+  }
+
+  function prepareCommentBodyCopy($body){
+    $body.find('.jras-comment-ancestors-trigger, .jras-comment-sizer, .jras-comment-expand-all').remove();
+    const $sizer = $body.children('#jras-commSizer-newBody');
+    $sizer.replaceWith($sizer.contents());
+  }
+
+  function cloneCommentAncestor($original){
+    const $originalBody = $original.children('div.txt[id^=comment_txt_]');
+    markCommentSignature($originalBody);
+    const $copy = $original.clone().addClass('jras-comment-ancestor-copy');
+    $copy[0].style.removeProperty('background-color');
+    $copy.find(selectors.commentAncestorTreeControl).remove();
+
+    const $body = $copy.children('div.txt[id^=comment_txt_]');
+    prepareCommentBodyCopy($body);
+    const boundary = markCommentSignature($body);
+    const $nodes = $body.contents();
+    const $message = boundary ? $nodes.slice(0, $nodes.index(boundary)) : $nodes;
+    $('<div class="jras-comment-ancestor-message"></div>').append($message).prependTo($body);
+    if (boundary) { boundary.remove() }
+    const $notice = $copy.children(selectors.blockedCommentNotice);
+    $copy.children().attr('inert', '');
+    if ($notice.length){
+      let expanded = $originalBody.css('display') !== 'none';
+      $body.toggle(expanded);
+      const originalLabel = $original.children(selectors.blockedCommentNotice).children('span')[0];
+      if (typeof originalLabel?.onclick === 'function'){
+        const $label = $notice.removeAttr('inert').children('span').first();
+        const $button = $('<button type="button" class="jras-comment-ancestor-block-toggle"></button>')
+          .text($label.text()).attr('style', $label.attr('style'))
+          .attr('aria-expanded', String(expanded))
+          .on('click', function(event){
+            event.stopPropagation();
+            expanded = !expanded;
+            $body.toggle(expanded);
+            $(this).attr('aria-expanded', String(expanded));
+          });
+        $label.replaceWith($button);
+      }
+    }
+    $copy.find('[id]').addBack().removeAttr('id');
+    $copy.find('video, audio').removeAttr('autoplay');
+    return $copy;
   }
 
   function makeTreeCommentNode(elm, commentID){
@@ -1467,7 +1834,7 @@ const JRAS_CurrVersion = '2.6.0';
     }
   }
 
-  function makeAvatarOnOldDesign(elm){
+  function makeAvatarOnOldDesign(elm, avatarOnly = false){
     if (page.isNewDesign){
       return
     }
@@ -1476,23 +1843,25 @@ const JRAS_CurrVersion = '2.6.0';
         return
       }
       $('div[id^=comment].comment').each(function(idx, elm){
-        makeAvatarOnOldDesign(elm, elm.id.replace('comment', ''));
+        makeAvatarOnOldDesign(elm);
       })
     }else{
       const $elm = $(elm);
-      const $avaOldElm = $elm.find('>div.avatar');
-      let commDate = $avaOldElm.attr('title');
-      $avaOldElm.before(`<img class="avatarForOldDesign" src="/pics/avatar/user/${$elm.attr('userid')}" title="${commDate}">`);
-      const $avaNewElm =  $elm.find('>img.avatarForOldDesign');
+      const $avaOldElm = $elm.children('div.avatar');
+      const userid = $elm.attr('userid');
+      if (!$avaOldElm.length || !userid) { return }
+      const commDate = $avaOldElm.attr('title');
+      const $avaNewElm = $('<img class="avatarForOldDesign">')
+        .attr('src', '/pics/avatar/user/' + userid)
+        .css('height', userOptions.val('avatarHeight') + 'px');
+      if (commDate) { $avaNewElm.attr('title', commDate) }
+      $avaOldElm.replaceWith($avaNewElm);
+      if (avatarOnly) { return }
 
-      $avaNewElm.css({'height': userOptions.val('avatarHeight') + 'px'});
-      //if(!userOptions.val('makeTreeComments')){
-      //  $avaNewElm.css({'margin-left': '-16px'});
-      //}
       $elm.find('>div[id^=comment_txt_].txt>span:not([class]):first').after('<br>');
-      $avaOldElm.remove();
-      if (userOptions.val('showCommentDate')){
-        $(`<span style="font-size: 75%;opacity: 0.5;">${commDate} — </span>`).insertBefore($elm.find('span.reply-link'));
+      if (commDate && userOptions.val('showCommentDate')){
+        $('<span class="jras-comment-date" style="font-size: 75%;opacity: 0.5;"></span>')
+          .text(commDate + ' — ').insertBefore($elm.find('span.reply-link'));
       }
     }
   }
@@ -1839,7 +2208,7 @@ const JRAS_CurrVersion = '2.6.0';
     });
   }
 
-  function makeTooltips(selector, openCallBack, delayOpening = false){
+  function makeTooltips(selector, openCallBack, delayOpening = false, options = {}){
     if (delayOpening) {
       $(selector).each(function(){
         const $item = $(this);
@@ -1881,7 +2250,8 @@ const JRAS_CurrVersion = '2.6.0';
             $(this).remove();
           });
         });
-      }
+      },
+      ...options
     });
   }
 
@@ -1959,24 +2329,40 @@ const JRAS_CurrVersion = '2.6.0';
 
         const commID = previewLink.match(/comment\d+$/g);
         if (commID && commID[0]){
-          // is comment
-          const $arr = [];
+          const $branch = $('<div></div>');
           const divCom = 'div#' + commID[0];
           const $inCom = $(doc).find(divCom);
-          $arr.push($inCom.parent().prev().clone().appendTo($jrasTTCont).css({opacity: 0.5}));
-          $inCom.parent().clone().appendTo($jrasTTCont).children().not(divCom).remove();
-          $arr.push($jrasTTCont.find(divCom));
-          $inCom.next().clone().appendTo($arr[$arr.length - 1].parent())
-            .css({opacity: 0.5}).children().remove('div.comment_list')
-            .each(function(){$arr.push($(this))});
-          $jrasTTCont.find('div.image img').css({'max-width': $jrasTTCont.innerWidth()});
-          $arr.forEach(function(elm){
-            makeQuotes();
-            removeRedirectLink(elm);
-            showHiddenComments(elm);
-            correctOldReactorLink(elm);
-            makeAvatarOnOldDesign(elm);
+          const $parentComment = $inCom.parent().prev().clone().appendTo($branch).css({opacity: 0.5});
+          const $targetList = $inCom.parent().clone().appendTo($branch);
+          $targetList.children().not(divCom).remove();
+          const $targetComment = $targetList.children(divCom);
+          const $replies = $inCom.next().clone().appendTo($targetComment.parent()).css({opacity: 0.5});
+          $replies.children('div.comment_list').remove();
+          $parentComment.add($targetComment).add($replies.children()).filter(selectors.comment).each(function(){
+            makeAvatarOnOldDesign(this, true);
           });
+          $branch.find('a.comment_show').each(function(){
+            const $link = $(this);
+            const $comment = $link.closest('div.comment[id]');
+            const id = $comment.attr('id');
+            const $original = $(id ? document.getElementById(id) : null);
+            const $originalBody = $original.children('div.txt');
+            if ($original.length && !$original.hasClass('hidden') && $originalBody.length
+              && $originalBody.css('display') !== 'none' && !$originalBody.find('a.comment_show').length){
+              const $body = $originalBody.clone();
+              prepareCommentBodyCopy($body);
+              $body.find('.jras-comment-date, .jras-nick-comment-link-cntnr').remove();
+              $link.closest('div.txt').empty().append($body.contents());
+              $comment.removeClass('hidden');
+            } else {
+              const fullComment = new URL(previewLink);
+              if (id) { fullComment.hash = id }
+              $link.removeClass('comment_show').removeAttr('onclick').attr('href', fullComment.href);
+            }
+          });
+          $branch.find('[id]').removeAttr('id');
+          $jrasTTCont.addClass('jras-comment-link-preview').append($branch.contents());
+          $jrasTTCont.find('div.image img').css({'max-width': $jrasTTCont.innerWidth()});
         }else{
           // is post
           let postID = previewLink.match(/post\/\d+$/g);
@@ -2900,6 +3286,159 @@ const JRAS_CurrVersion = '2.6.0';
       }
       .treeCross-new:hover, .treeCross-new-toparent:hover {
         background-color: rgb(254, 204, 101);
+      }
+      .jras-comment-ancestors-trigger {
+        display: inline-block;
+        vertical-align: middle;
+        padding: 0;
+        border: 0;
+        background: transparent no-repeat center;
+        background-image: url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAGXRFWHRTb2Z0d2FyZQBBZG9iZSBJbWFnZVJlYWR5ccllPAAAAUNJREFUeNqkU11Og0AQnm04QI/AEfQGcAO9QXnRUJuGqml8M75oUhOlhEqtD3IDewO5QfcIHKEH2B8/WqBgTAr4JcMAM/Ptt7OzjIAgjAaMMZOOQGudjkduXP3H/GDxCu9Rc/je+GpSfPSklB6MWlhtMTZ7ftHUHrbCdu6mN2lPgLWLKSk3j08z05BSUEf0YQNDCkn/gSE6KMCRcxzpngAK1vBnLeoTTdpixHICJR3SlOLdQuCkthKx5FcxR84c+V95feGIrm+nFtx3JdnRSmUE1Qk1If+eDlP7YBQRKaq9YI7SiiN5w/bd/gtbxOOSIDvbXFKMBq0R/NQ7yTsFZq0QOVAxDwM/LQkwGBzuNHoLef7rPHu4w1EfhNnWiv7wZbSYHPrUABeXbpUk+Vgt7fIyNSFYvUdbXCJbCMGFqM/NjwADANx60v2kqu2YAAAAAElFTkSuQmCC") !important;
+        height: 16px !important;
+        width: 16px !important;
+        cursor: pointer;
+      }
+      .ui-tooltip.jras-comment-ancestors-tooltip {
+        box-sizing: border-box;
+        width: 50vw;
+        max-width: none;
+        max-height: 75vh;
+        overflow: auto;
+        z-index: 500;
+        border: 1px solid rgb(102, 102, 102);
+        border-radius: 5px;
+        box-shadow: 6px 6px 8px rgba(0, 0, 0, 0.5);
+      }
+      .jras-comment-ancestor-chain:has(.jras-comment-ancestor-copy > .avatarForOldDesign) {
+        padding-left: 1.2em;
+      }
+      .jras-comment-ancestor-copy.comment:has(> .avatarForOldDesign) {
+        display: flow-root;
+      }
+      .jras-comment-ancestor-copy.comment {
+        max-height: 10em;
+        overflow-wrap: anywhere;
+        cursor: pointer;
+        box-sizing: border-box;
+        width: auto !important;
+        margin-left: 0 !important;
+        margin-right: 0 !important;
+      }
+      .jras-comment-ancestor-copy.comment > * {
+        pointer-events: none;
+      }
+      .jras-comment-ancestor-block-toggle {
+        pointer-events: auto;
+        border: 0;
+        padding: 0;
+        background: none;
+        font: inherit;
+        text-align: inherit;
+      }
+      .jras-comment-ancestor-copy.comment,
+      .jras-comment-ancestor-copy.comment > .txt {
+        border-color: transparent !important;
+        outline: none !important;
+        box-shadow: none !important;
+      }
+      .jras-comment-ancestor-copy .reply-link > * + *,
+      .jras-comment-ancestor-copy .comments_bottom > * + *,
+      .jras-comment-ancestor-copy .comments_bottom .comment_username + *,
+      .jras-comment-ancestor-copy .comment_rating > * + * {
+        margin-inline-start: .3em;
+      }
+      .jras-comment-link-preview .reply-link > * + *,
+      .jras-comment-link-preview .comments_bottom > * + *,
+      .jras-comment-link-preview .comments_bottom .comment_username + *,
+      .jras-comment-link-preview .comment_rating {
+        margin-inline-start: .35em;
+      }
+      .jras-comment-ancestor-copy .reply-link,
+      .jras-comment-ancestor-copy .comment_rating {
+        margin-inline-start: .4em;
+      }
+      .jras-comment-ancestor-message {
+        display: -webkit-box;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 3;
+        min-height: 0;
+        max-height: 3lh;
+        overflow: hidden;
+      }
+      .jras-comment-ancestor-message p {
+        margin: 0;
+      }
+      .jras-sticky-comments {
+        position: fixed;
+        pointer-events: none;
+        visibility: hidden;
+      }
+      .jras-sticky-comments-visible {
+        visibility: visible;
+      }
+      .jras-sticky-comment {
+        position: relative;
+        box-sizing: border-box;
+        line-height: 1.125;
+        height: ${page.isNewDesign ? '5.5em' : '3.8em'};
+      }
+      .jras-sticky-comment-measure {
+        position: absolute;
+        width: 0;
+        visibility: hidden;
+      }
+      .jras-sticky-comment[role="button"] {
+        pointer-events: auto;
+        cursor: pointer;
+      }
+      .jras-sticky-comment-preview {
+        position: absolute;
+        top: 0;
+        left: 0;
+        right: 0;
+        border-radius: inherit;
+        max-height: 100%;
+        overflow: hidden;
+        box-shadow: 0px 5px 10px 2px rgba(0, 0, 0, 0.6);
+      }
+      .jras-sticky-comment-preview > .comment {
+        margin-left: 0;
+        margin-right: 0;
+        margin-bottom: 0;
+        width: 100%;
+        box-sizing: border-box;
+      }
+      .jras-sticky-comment-text {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .jras-sticky-comment .reply-link > * + * {
+        margin-left: .35em;
+      }
+      .jras-sticky-comment .comment_rating {
+        margin-left: .5em;
+      }
+      .jras-sticky-comment-content,
+      .jras-sticky-comment-expanded .jras-sticky-comment-text,
+      .jras-sticky-comment:not(.jras-sticky-comment-expanded) .jras-sticky-comment-content + br,
+      .jras-sticky-comment:not(.jras-sticky-comment-expanded) .jras-comment-sizer + br {
+        display: none;
+      }
+      .jras-sticky-comment-expanded .jras-sticky-comment-content {
+        display: contents;
+      }
+      .jras-sticky-comment:not(.jras-sticky-comment-expanded) .jras-comment-sizer,
+      .jras-sticky-comment:not(.jras-sticky-comment-expanded) .jras-comment-expand-all {
+        display: none;
+      }
+      .jras-sticky-comment-expanded > .jras-sticky-comment-preview {
+        height: auto;
+        max-height: none;
+      }
+      .jras-sticky-comment-expanded .jras-sticky-comment-body {
+        height: auto !important;
+        overflow: visible !important;
       }
       .jras-tooltip-caption {
         font-size: large;
@@ -3858,6 +4397,7 @@ const JRAS_CurrVersion = '2.6.0';
                 <div id="jras-prop-gui-tab-3" class="jras-tabs-panel">
                   <div class="jras-tabs-panel-content">
                     <section class="jras-prop-gui-section"> ${getHTMLProp('tooltipShowDelay')} </section>
+                    <section class="jras-prop-gui-section"> ${getHTMLProp('commentAncestorCount')} </section>
                     <section class="jras-prop-gui-section"> ${getHTMLProp('isToBeLoadingUserData')} </section>
                     <section class="jras-prop-gui-section jras-prop-gui-subsection">
                       ${getHTMLProp('showUTOnLine')} <br>
@@ -3889,6 +4429,9 @@ const JRAS_CurrVersion = '2.6.0';
                     <section class="jras-prop-gui-section"> ${getHTMLProp('makeTreeComments')} </section>
                     <section class="jras-prop-gui-section jras-prop-gui-subsection">
                       ${getHTMLProp('treeCommentsOnlyFullPost')} </section>
+                    <section class="jras-prop-gui-section"> ${getHTMLProp('stickyComments')} </section>
+                    <section class="jras-prop-gui-section jras-prop-gui-subsection">
+                      ${getHTMLProp('stickyCommentsOnlyFullPost')} </section>
                     <section class="jras-prop-gui-section"> ${getHTMLProp('makeAvatarOnOldDesign')} </section>
                     <section class="jras-prop-gui-section jras-prop-gui-subsection">
                       ${getHTMLProp('makeAvatarOnlyFullPost')} <br>
@@ -5140,6 +5683,9 @@ const JRAS_CurrVersion = '2.6.0';
     this.JRAS_GUI_CORRECTREDIRECTLINK = {ru: ' Раскрывать ссылки из редиректа'};
     this.JRAS_GUI_REMOVESHAREBUTTONS = {ru: ' Удалить кнопки "Поделиться..." (vk, fb, twitter и т.п.)'};
     this.JRAS_GUI_TREECOMMENTSONLYFULLPOST = {ru: ' Дерево комментариев только для полного поста'};
+    this.JRAS_GUI_STICKYCOMMENTS = {ru: ' Закреплять предка текущего комментария'};
+    this.JRAS_GUI_STICKYCOMMENTSONLYFULLPOST = {ru: ' Закрепление только для полного поста'};
+    this.JRAS_STICKYCOMMENTS_GOTO = {ru: 'Перейти к комментарию'};
     this.JRAS_GUI_WHENCOLLAPSEMAKEREAD = {ru: ' При сворачивании ветки комментариев все дочерние помечаются прочитанными'};
     this.JRAS_GUI_FIXEDTOPBAR = {ru: ' Зафиксировать верхнюю панель наверху окна'};
     this.JRAS_GUI_HIDEFIXEDTOPBAR = {ru: ' Скрывать зафиксированную верхнюю панель'};
@@ -5187,6 +5733,8 @@ const JRAS_CurrVersion = '2.6.0';
     this.JRAS_GUI_TABSTYLE = {ru: 'Стиль'};
     this.JRAS_GUI_TABEXPIMP = {ru: 'Экспорт/Импорт'};
     this.JRAS_GUI_TOOLTIPSHOWDELAY = {ru: 'Задержка появления Tooltip\u0027а (мс)'};
+    this.JRAS_GUI_COMMENTANCESTORCOUNT = {ru: 'Предков в цепочке ответов (0 — выключить)'};
+    this.JRAS_COMMENT_ANCESTORS = {ru: 'Показать цепочку ответов'};
     this.JRAS_LOADINGUSERDATA = {ru: 'Загрузка данных...'};
     this.JRAS_SENDPRIVMESS = {ru: 'Отправить сообщение'};
     this.JRAS_ADDFRIEND = {ru: 'Добавить в друзья'};
